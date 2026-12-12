@@ -17,9 +17,13 @@ python -m unittest -v
 
 The first command validates the original UTF-8 BOM, semicolon-separated
 export's columns, checks rows for missing or extra fields and duplicate
-URLs, and prints counts. The second writes a **new**, comma-separated
+URLs and unterminated quoted fields, and prints counts. The second writes a **new**, comma-separated
 UTF-8 CSV with the original 11 columns and a `split` column. Existing files
-are preserved.
+are preserved. The exporter streams rows to a temporary file in the output
+directory, including when a filter is active. It publishes the manifest
+only after checking the whole catalogue. The destination filesystem must
+support hard links. An interrupted export can be retried with the same
+name if the destination does not yet exist.
 
 The split groups rows by the normalized `AUTHOR` label. A stable SHA-256
 bucket selects roughly 10% of labels for validation. Adjust this with

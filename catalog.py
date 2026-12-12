@@ -3,8 +3,11 @@
 import argparse
 import csv
 import hashlib
+import os
 from collections import Counter
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import unicodedata
 
 
@@ -16,7 +19,7 @@ FIELDS = (
 
 def rows(source):
     """Read the original semicolon-delimited UTF-8 catalogue, including its BOM."""
-    reader = csv.DictReader(source, delimiter=";")
+    reader = csv.DictReader(source, delimiter=";", strict=True)
     if reader.fieldnames != list(FIELDS):
         raise ValueError("Unexpected columns. Use the original semicolon-delimited export.")
     known = set()
@@ -37,6 +40,26 @@ def split_for(author, validation_percent=10):
     return "validation" if bucket < validation_percent else "train"
 
 
+@contextmanager
+def new_manifest(path):
+    """Write privately, then publish the complete file without replacing any destination."""
+    if os.path.lexists(path):
+        raise FileExistsError(f"Destination already exists: {path}")
+    stream = NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=path.parent, prefix=".catalog-", delete=False
+    )
+    try:
+        with stream:
+            writer = csv.DictWriter(stream, fieldnames=(*FIELDS, "split"))
+            writer.writeheader()
+            yield writer
+        # A concurrent export can still create path during validation. Hard-link creation
+        # fails atomically in that case, unlike replace() or a second exists() check.
+        os.link(stream.name, path)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", type=Path, default=Path(__file__).with_name("catalog.csv"))
@@ -48,26 +71,30 @@ def main():
     if not 0 <= args.validation_percent <= 100:
         parser.error("--validation-percent must be between 0 and 100")
     try:
-        # Validate all rows before creating any file, even when a filter is used.
-        with args.catalog.open(encoding="utf-8-sig", newline="") as source:
-            selected = [
-                dict(row, split=split_for(row["AUTHOR"], args.validation_percent))
-                for row in rows(source)
-                if (not args.form or row["FORM"].casefold() == args.form.casefold())
-                and (not args.school or row["SCHOOL"].casefold() == args.school.casefold())
-            ]
-        if not selected:
-            parser.error("No records match the selection")
-        if args.output:
-            with args.output.open("x", encoding="utf-8", newline="") as target:
-                writer = csv.DictWriter(target, fieldnames=(*FIELDS, "split"))
-                writer.writeheader()
-                writer.writerows(selected)
+        form = args.form.casefold() if args.form else None
+        school = args.school.casefold() if args.school else None
+        counts = Counter()
+        assignments = {}
+        destination = new_manifest(args.output) if args.output else nullcontext()
+        with args.catalog.open(encoding="utf-8-sig", newline="") as source, destination as writer:
+            for row in rows(source):
+                if form and row["FORM"].casefold() != form:
+                    continue
+                if school and row["SCHOOL"].casefold() != school:
+                    continue
+                author = row["AUTHOR"]
+                if author not in assignments:
+                    assignments[author] = split_for(author, args.validation_percent)
+                split = assignments[author]
+                counts[split] += 1
+                if writer is not None:
+                    writer.writerow(dict(row, split=split))
+            if not counts:
+                raise ValueError("No records match the selection")
     except (csv.Error, ValueError, OSError) as exc:
         parser.error(str(exc))
 
-    counts = Counter(row["split"] for row in selected)
-    print(f"{len(selected)} works, {len({row['AUTHOR'] for row in selected})} author labels")
+    print(f"{sum(counts.values())} works, {len(assignments)} author labels")
     print(f"{counts['train']} train, {counts['validation']} validation")
 
 
